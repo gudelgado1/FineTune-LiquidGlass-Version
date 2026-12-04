@@ -81,50 +81,24 @@ extension MenuBarPopupView {
                     .id(PopupKeyboardNavModel.RowID.device(uid: device.uid))
                 }
             } else {
-                compactOutputsContent
+                outputDevicesContent
             }
         }
     }
 
-    var outputLayout: PopupOutputLayout {
-        PopupOutputLayout(devices: sortedDevices, defaultUID: deviceVolumeMonitor.defaultDeviceUID)
-    }
-
     var visibleOutputDevices: [AudioDevice] {
-        outputLayout.visibleDevices(showingAlternatives: showingOtherOutputs)
+        PopupOutputLayout(devices: sortedDevices, defaultUID: deviceVolumeMonitor.defaultDeviceUID).visibleDevices
     }
 
-    @ViewBuilder
-    var compactOutputsContent: some View {
-        let layout = outputLayout
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack {
-                SectionHeader(title: layout.active == nil ? "Choose an Output" : "Current Output")
-                Spacer()
-                if layout.active != nil && !layout.alternatives.isEmpty {
-                    Button {
-                        setShowingOtherOutputs(!showingOtherOutputs)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(showingOtherOutputs ? "Hide Other Outputs" : "Other Outputs (\(layout.alternatives.count))")
-                            Image(systemName: "chevron.down")
-                                .rotationEffect(.degrees(showingOtherOutputs ? 180 : 0))
-                                .animation(DesignTokens.Animation.disclosure, value: showingOtherOutputs)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .help("Show or hide other outputs (⇧⌘O)")
-                    .accessibilityValue(showingOtherOutputs ? "Expanded" : "Collapsed")
-                    .accessibilityIdentifier("output.alternatives.toggle")
-                }
-            }
-            if visibleOutputDevices.isEmpty {
+    var outputDevicesContent: some View {
+        let devices = visibleOutputDevices
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            SectionHeader(title: "Output")
+            if devices.isEmpty {
                 Text("No output devices available")
                     .font(.callout).foregroundStyle(.secondary).padding(.vertical, 8)
             } else {
-                ForEach(visibleOutputDevices) { device in
+                ForEach(devices) { device in
                     outputDeviceRow(device)
                         .transition(.opacity)
                 }
@@ -202,23 +176,7 @@ extension MenuBarPopupView {
         .id(PopupKeyboardNavModel.RowID.device(uid: device.uid))
     }
 
-    func setShowingOtherOutputs(_ show: Bool) {
-        // Animate the disclosure itself, not just its chevron. Keep navigation
-        // synchronous so removed rows cannot retain keyboard selection during
-        // the visual collapse. The shared token also honors Reduce Motion.
-        withAnimation(DesignTokens.Animation.disclosure) {
-            if !show, let expandedRowID,
-               outputLayout.alternatives.contains(where: { $0.uid == expandedRowID }) {
-                inlineEditor.dismissCurrent()
-                self.expandedRowID = nil
-            }
-            showingOtherOutputs = show
-        }
-        syncNavOrder()
-    }
-
-    /// Sound-effects row follows the apps on the compact home screen, keeping
-    /// the primary output and per-app controls adjacent.
+    /// Sound-effects row follows the apps on the compact home screen.
     /// Output tab only, and hidden in edit mode, is enforced by the caller.
     /// Sentinel `expandedRowID` value for the Sound Effects selector — disjoint from
     /// device UIDs and app persistence IDs, so it shares the single-open-row slot

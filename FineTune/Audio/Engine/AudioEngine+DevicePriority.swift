@@ -90,45 +90,78 @@ extension AudioEngine {
             $0.uid != excluding && aliveCheck($0.id)
         }
     }
-    func restoreConfirmedDefault() {
-        if let restoreUID = lastConfirmedDefaultUID,
-           let device = deviceMonitor.device(for: restoreUID),
-           isAliveCheck(device.id) {
-            if deviceVolumeMonitor.defaultDeviceUID != restoreUID {
-                if deviceVolumeMonitor.setDefaultDevice(device.id) {
-                    outputEchoTracker.increment(restoreUID)
-                    logger.info("Restored default → \(device.name)")
+    /// Records both manual and automatic selections for disconnect recovery.
+    func confirmDefaultOutput(_ uid: String, routeApps: Bool = true) {
+        if uid != lastConfirmedDefaultUID {
+            previousOutputUIDs.removeAll { $0 == uid }
+            if let previous = lastConfirmedDefaultUID,
+               let device = deviceMonitor.device(for: previous),
+               isAliveCheck(device.id) {
+                previousOutputUIDs.append(previous)
+            }
+            lastConfirmedDefaultUID = uid
+        }
+        if routeApps { routeFollowsDefaultApps(to: uid) }
+    }
+
+    @discardableResult
+    func selectDefaultOutput(_ device: AudioDevice, routeApps: Bool = true) -> Bool {
+        // Some monitor implementations deliver the HAL write callback synchronously.
+        isSettingDefaultOutput = true
+        defer { isSettingDefaultOutput = false }
+        if deviceVolumeMonitor.readCurrentDefaultOutputUID() != device.uid {
+            guard deviceVolumeMonitor.setDefaultDevice(device.id),
+                  deviceVolumeMonitor.readCurrentDefaultOutputUID() == device.uid else { return false }
+        }
+        confirmDefaultOutput(device.uid, routeApps: routeApps)
+        return true
+    }
+
+    func cancelPendingOutputSelection() {
+        pendingConnectedOutputUID = nil
+        outputSelectionRetryTask?.cancel()
+        outputSelectionRetryTask = nil
+        retryingOutputUID = nil
+    }
+
+    /// Retries only this selection. A newer automatic or manual selection cancels it.
+    func retryDefaultOutput(_ uid: String, onConfirmed: (@MainActor () -> Void)? = nil) {
+        outputSelectionRetryTask?.cancel()
+        retryingOutputUID = uid
+        let initialOutput = deviceVolumeMonitor.readCurrentDefaultOutputUID()
+        outputSelectionRetryTask = Task { @MainActor [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.outputSelectionRetryTask = nil
+                    self?.retryingOutputUID = nil
                 }
             }
-            routeFollowsDefaultApps(to: restoreUID)
-        } else {
-            reEvaluateOutputDefault()
+            for delay in [Duration.milliseconds(100), .milliseconds(250)] {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled,
+                      let device = self.deviceMonitor.device(for: uid) else { return }
+                let current = self.deviceVolumeMonitor.readCurrentDefaultOutputUID()
+                // An independent change to a live output takes precedence.
+                if let current, current != initialOutput, current != uid { return }
+                guard self.isAliveCheck(device.id),
+                      self.selectDefaultOutput(device, routeApps: onConfirmed == nil) else { continue }
+                onConfirmed?()
+                return
+            }
+            self?.logger.warning("Could not confirm the requested default output after retrying")
         }
     }
 
-    /// Ensures system default matches highest-priority alive connected device.
-    /// Routes followsDefault apps and switches their taps if default changes.
-    /// Returns the resolved target UID.
-    @discardableResult
-    func reEvaluateOutputDefault(excluding: String? = nil) -> String? {
-        guard let target = Self.resolveHighestPriority(
-            priorityOrder: settingsManager.devicePriorityOrder,
-            connectedDevices: outputDevices,
-            excluding: excluding,
-            isAlive: isAliveCheck
-        ) else { return nil }
-
-        let currentDefault = deviceVolumeMonitor.defaultDeviceUID
-        if target.uid != currentDefault {
-            if deviceVolumeMonitor.setDefaultDevice(target.id) {
-                outputEchoTracker.increment(target.uid)
-                logger.info("System default → \(target.name)")
+    func fallbackOutput(excluding uid: String) -> AudioDevice? {
+        let candidates = [lastConfirmedDefaultUID].compactMap { $0 }
+            + Array(previousOutputUIDs.reversed())
+            + [deviceVolumeMonitor.defaultDeviceUID].compactMap { $0 }
+        for candidate in candidates where candidate != uid {
+            if let device = deviceMonitor.device(for: candidate), isAliveCheck(device.id) {
+                return device
             }
         }
-
-        lastConfirmedDefaultUID = target.uid
-        routeFollowsDefaultApps(to: target.uid)
-        return target.uid
+        return outputDevices.first { $0.uid != uid && isAliveCheck($0.id) }
     }
 
     /// Ensures system default input matches highest-priority alive connected input device.
@@ -169,6 +202,8 @@ extension AudioEngine {
 
         Task {
             for (app, tap) in tapsToSwitch {
+                guard self.followsDefault.contains(app.id),
+                      self.appDeviceRouting[app.id] == targetUID else { continue }
                 let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: true)
                 if await self.switchDeviceWithRetry(tap, to: [targetUID], preferredTapSourceDeviceUID: preferredTapSourceUID) {
                     self.applyTapOutputState(to: tap, for: app.id, deviceUIDs: [targetUID])
@@ -218,23 +253,51 @@ extension AudioEngine {
         // Clean up alive watcher — use UID lookup since device is already removed from monitor
         removeAliveWatcher(forUID: deviceUID)
 
-        // If we were waiting for macOS to auto-switch to this device, cancel — it's gone
-        if case .pendingAutoSwitch(let uid, let task) = outputPriorityState, uid == deviceUID {
-            task.cancel()
-            outputPriorityState = .stable
+        if pendingConnectedOutputUID == deviceUID || retryingOutputUID == deviceUID {
+            cancelPendingOutputSelection()
+        }
+        previousOutputUIDs.removeAll { $0 == deviceUID }
+
+        // macOS may already have changed the default before the disconnect callback.
+        let wasDefaultOutput = deviceUID == (lastConfirmedDefaultUID ?? deviceVolumeMonitor.defaultDeviceUID)
+        let preferred = fallbackOutput(excluding: deviceUID)
+        guard wasDefaultOutput else {
+            routeAppsAfterOutputDisconnect(deviceUID, name: deviceName, fallback: preferred)
+            return
         }
 
-        // Snapshot before async callbacks can update it
-        let wasDefaultOutput = deviceUID == deviceVolumeMonitor.defaultDeviceUID
+        if let preferred, selectDefaultOutput(preferred, routeApps: false) {
+            routeAppsAfterOutputDisconnect(deviceUID, name: deviceName, fallback: preferred)
+            routeFollowsDefaultApps(to: preferred.uid)
+            return
+        }
 
-        // Use priority-based fallback (resolve checks isDeviceAlive internally)
-        let fallbackDevice = Self.resolveHighestPriority(
-            priorityOrder: settingsManager.devicePriorityOrder,
-            connectedDevices: outputDevices,
-            excluding: deviceUID,
-            isAlive: isAliveCheck
-        )
+        // If the write failed, use only an output the HAL actually selected.
+        let actual = deviceVolumeMonitor.readCurrentDefaultOutputUID().flatMap { uid -> AudioDevice? in
+            guard uid != deviceUID, let device = deviceMonitor.device(for: uid),
+                  isAliveCheck(device.id) else { return nil }
+            return device
+        }
+        if let actual {
+            confirmDefaultOutput(actual.uid, routeApps: false)
+        } else {
+            lastConfirmedDefaultUID = nil
+        }
+        routeAppsAfterOutputDisconnect(deviceUID, name: deviceName, fallback: actual)
+        if let actual { routeFollowsDefaultApps(to: actual.uid) }
 
+        if let preferred, preferred.uid != actual?.uid, pendingConnectedOutputUID == nil {
+            retryDefaultOutput(preferred.uid) { [weak self] in
+                guard let self else { return }
+                if actual == nil {
+                    self.routeAppsAfterOutputDisconnect(deviceUID, name: deviceName, fallback: preferred)
+                }
+                self.routeFollowsDefaultApps(to: preferred.uid)
+            }
+        }
+    }
+
+    private func routeAppsAfterOutputDisconnect(_ deviceUID: String, name deviceName: String, fallback fallbackDevice: AudioDevice?) {
         var affectedApps: [AudioApp] = []
         var singleModeTapsToSwitch: [(tap: any ProcessTapControlling, fallbackUID: String)] = []
         var multiModeTapsToUpdate: [(tap: any ProcessTapControlling, remainingUIDs: [String])] = []
@@ -265,13 +328,13 @@ extension AudioEngine {
             }
 
             // Single-device mode (or multi-mode with no remaining devices): switch to fallback
+            // Keep the persisted device so an explicit route can be restored on reconnection.
+            followsDefault.insert(app.id)
             if let fallback = fallbackDevice {
                 appDeviceRouting[app.id] = fallback.uid
-                // Set to follow default in-memory (UI shows "System Audio")
-                // Don't persist - original device preference stays in settings for reconnection
-                followsDefault.insert(app.id)
                 singleModeTapsToSwitch.append((tap: tap, fallbackUID: fallback.uid))
             } else {
+                appDeviceRouting.removeValue(forKey: app.id)
                 logger.error("No fallback device available for \(app.name)")
             }
         }
@@ -288,6 +351,7 @@ extension AudioEngine {
             Task {
                 // Handle single-mode switches — source device is dead, skip crossfade
                 for (tap, fallbackUID) in singleModeTapsToSwitch {
+                    guard self.appDeviceRouting[tap.app.id] == fallbackUID else { continue }
                     let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [fallbackUID], isFollowsDefault: true)
                     if await self.switchDeviceWithRetry(tap, to: [fallbackUID], preferredTapSourceDeviceUID: preferredTapSourceUID, sourceDeviceDead: true) {
                         self.applyTapOutputState(to: tap, for: tap.app.id, deviceUIDs: [fallbackUID])
@@ -313,11 +377,6 @@ extension AudioEngine {
             if settingsManager.appSettings.showDeviceDisconnectAlerts {
                 showDisconnectNotification(deviceName: deviceName, fallbackName: fallbackName, affectedApps: affectedApps)
             }
-        }
-
-        // If the disconnected device was the system default, override to priority fallback
-        if wasDefaultOutput {
-            reEvaluateOutputDefault(excluding: deviceUID)
         }
     }
 
@@ -396,67 +455,30 @@ extension AudioEngine {
             }
         }
 
-        // Only override the default if the newly connected device IS the highest-priority
-        // device (i.e., a higher-priority device just came back). If a lower-priority device
-        // connects while the user is on a higher-priority device, respect the current default —
-        // the user chose it. We still enter PENDING_AUTOSWITCH to guard against macOS
-        // auto-switching to the new device.
-        let currentDefault = deviceVolumeMonitor.defaultDeviceUID
-        let isNewDeviceHigherPriority = (deviceUID == Self.resolveHighestPriority(
-            priorityOrder: settingsManager.devicePriorityOrder,
-            connectedDevices: outputDevices,
-            isAlive: isAliveCheck
-        )?.uid)
-
-        // If this device is present but not alive, watch for it to become alive
-        if let device = deviceMonitor.device(for: deviceUID),
-           !isAliveCheck(device.id) {
-            installAliveWatcher(deviceID: device.id, uid: deviceUID, name: deviceName)
+        if lastConfirmedDefaultUID == nil {
+            lastConfirmedDefaultUID = deviceVolumeMonitor.defaultDeviceUID
         }
+        cancelPendingOutputSelection()
+        pendingConnectedOutputUID = deviceUID
+        selectConnectedOutputIfReady(deviceUID, name: deviceName)
+    }
 
-        if isNewDeviceHigherPriority, deviceUID != currentDefault {
-            // A higher-priority device reconnected — switch to it
-            reEvaluateOutputDefault()
-        } else if !isNewDeviceHigherPriority, currentDefault == deviceUID {
-            // macOS already auto-switched to the lower-priority device — restore
-            // what the user was on (not highest priority — they may have chosen a mid-priority device)
-            restoreConfirmedDefault()
+    func selectConnectedOutputIfReady(_ uid: String, name: String) {
+        guard pendingConnectedOutputUID == uid, let device = deviceMonitor.device(for: uid) else { return }
+        guard isAliveCheck(device.id) else {
+            installAliveWatcher(deviceID: device.id, uid: uid, name: name)
+            return
         }
-
-        // Cancel any existing PENDING_AUTOSWITCH before entering a new one.
-        if case .pendingAutoSwitch(_, let oldTask) = outputPriorityState {
-            oldTask.cancel()
-            outputPriorityState = .stable
+        pendingConnectedOutputUID = nil
+        if !selectDefaultOutput(device) {
+            retryDefaultOutput(uid)
         }
-
-        // Always enter PENDING_AUTOSWITCH for the newly connected device.
-        // macOS may auto-switch to it multiple times during BT firmware handshake.
-        // Without this grace period, auto-switches would be treated as "genuine user change".
-        let transport = deviceMonitor.device(for: deviceUID)?.id.readTransportType()
-        let timeout = (transport == .bluetooth || transport == .bluetoothLE)
-            ? btAutoSwitchGracePeriod
-            : autoSwitchGracePeriod
-
-        let timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(timeout))
-            guard let self, !Task.isCancelled else { return }
-            self.outputPriorityState = .stable
-            self.logger.debug("Auto-switch grace period expired, no macOS switch detected")
-        }
-
-        lastAutoSwitchOverrideTime = nil
-        outputPriorityState = .pendingAutoSwitch(
-            connectedDeviceUID: deviceUID,
-            timeoutTask: timeoutTask
-        )
-        logger.debug("Entered PENDING_AUTOSWITCH for \(deviceName) (\(timeout)s grace)")
     }
 
     // MARK: - Alive Watchers
 
     /// Installs a one-shot HAL listener for kAudioDevicePropertyDeviceIsAlive on a device
-    /// that is present but not yet alive. When the device becomes alive, re-runs
-    /// handleDeviceConnected so priority is re-evaluated. Self-removes after firing or timeout.
+    /// that is present but not yet alive. Self-removes after firing or timeout.
     func installAliveWatcher(deviceID: AudioDeviceID, uid: String, name: String) {
         guard aliveWatchers[deviceID] == nil else { return }
 
@@ -468,10 +490,10 @@ extension AudioEngine {
 
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isAliveCheck(deviceID) else { return }
-                self.logger.info("Device became alive: \(name) (\(uid)), re-evaluating priority")
+                guard let self, self.aliveWatchers[deviceID]?.uid == uid,
+                      self.isAliveCheck(deviceID) else { return }
                 self.removeAliveWatcher(deviceID)
-                self.handleDeviceConnected(uid, name: name)
+                self.selectConnectedOutputIfReady(uid, name: name)
             }
         }
 
@@ -486,6 +508,9 @@ extension AudioEngine {
             guard let self, !Task.isCancelled else { return }
             self.logger.debug("Alive watcher timed out for \(name) (\(uid))")
             self.removeAliveWatcher(deviceID)
+            if self.pendingConnectedOutputUID == uid {
+                self.pendingConnectedOutputUID = nil
+            }
         }
 
         aliveWatchers[deviceID] = (uid: uid, block: block, timeout: timeoutTask)
@@ -512,91 +537,37 @@ extension AudioEngine {
         removeAliveWatcher(deviceID)
     }
     func handleDefaultDeviceChanged(_ newDefaultUID: String) {
-        // State machine: if we're waiting for macOS to auto-switch after a device connect,
-        // check whether this change is the expected auto-switch or user intent.
-        if case .pendingAutoSwitch(let pendingUID, let timeoutTask) = outputPriorityState {
-            // Check echoes FIRST — FineTune's own changes (UI, restoreConfirmedDefault)
-            // create echoes. Consuming before Case 1 ensures FineTune UI changes aren't
-            // mistaken for macOS auto-switches.
-            if outputEchoTracker.consume(newDefaultUID) {
-                return
-            }
+        guard !isSettingDefaultOutput, newDefaultUID != lastConfirmedDefaultUID else { return }
 
-            if newDefaultUID == pendingUID {
-                // Settling heuristic: if >1s since last override, BT auto-switches have
-                // settled. This is likely the user changing via System Settings — accept it.
-                // BT auto-switches happen within ms; user actions take >1s.
-                if let lastOverride = lastAutoSwitchOverrideTime,
-                   Date().timeIntervalSince(lastOverride) > 1.0 {
-                    timeoutTask.cancel()
-                    outputPriorityState = .stable
-                    lastConfirmedDefaultUID = newDefaultUID
-                    lastAutoSwitchOverrideTime = nil
-                    routeFollowsDefaultApps(to: newDefaultUID)
-                    let deviceName = deviceMonitor.device(for: newDefaultUID)?.name ?? newDefaultUID
-                    logger.info("Accepted user change to \(deviceName) (settled >1s)")
-                    return
-                }
+        // The HAL may report a new default before it reports the jack/device list change.
+        // Reconcile that change before treating the default notification as a manual choice.
+        let priorDefault = lastConfirmedDefaultUID
+        (deviceMonitor as? AudioDeviceMonitor)?.refreshForDefaultOutputChange(newDefaultUID)
+        guard lastConfirmedDefaultUID == priorDefault else { return }
 
-                // Case 1: macOS auto-switched to the newly connected device — restore what
-                // the user was on. Re-enter PENDING_AUTOSWITCH for further auto-switches.
-                timeoutTask.cancel()
-                restoreConfirmedDefault()
-                lastAutoSwitchOverrideTime = Date()
-                let transport = deviceMonitor.device(for: pendingUID)?.id.readTransportType()
-                let timeout = (transport == .bluetooth || transport == .bluetoothLE)
-                    ? btAutoSwitchGracePeriod
-                    : autoSwitchGracePeriod
-                let newTimeoutTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(timeout))
-                    guard let self, !Task.isCancelled else { return }
-                    self.outputPriorityState = .stable
-                    self.lastAutoSwitchOverrideTime = nil
-                    self.logger.debug("Auto-switch grace period expired after override")
-                }
-                outputPriorityState = .pendingAutoSwitch(
-                    connectedDeviceUID: pendingUID,
-                    timeoutTask: newTimeoutTask
-                )
-                return
-            }
+        let priorOutputDisappeared = priorDefault.map { uid in
+            deviceMonitor.device(for: uid).map { isAliveCheck($0.id) } != true
+        } ?? false
 
-            // Case 3: Genuine user intent (different device, not our echo) — respect it.
-            timeoutTask.cancel()
-            outputPriorityState = .stable
-            lastAutoSwitchOverrideTime = nil
+        if priorOutputDisappeared, let priorDefault,
+           let fallback = fallbackOutput(excluding: priorDefault), fallback.uid != newDefaultUID {
+            if selectDefaultOutput(fallback) { return }
+            if retryingOutputUID != fallback.uid { retryDefaultOutput(fallback.uid) }
         }
 
-        // Suppress echo from our own priority-based override (when not in pendingAutoSwitch)
-        if outputEchoTracker.consume(newDefaultUID) {
-            return
-        }
-
-        // If any echo counter is pending, another override is in flight — skip interim routing
-        if outputEchoTracker.hasPending {
-            logger.debug("Skipping followsDefault routing — echo pending")
-            return
-        }
-
-        // Check if the new default device is known and alive.
         guard let newDevice = deviceMonitor.device(for: newDefaultUID) else {
-            // Device not yet in monitor's list (e.g., BT device default-changed before device-list
-            // notification). Defer — the upcoming handleDeviceConnected will enforce priority.
             recordUnknownDefaultDevice()
             logger.debug("Default changed to unknown device \(newDefaultUID), deferring to device list refresh")
             return
         }
-
-        let newDeviceIsAlive = isAliveCheck(newDevice.id)
-
-        if !newDeviceIsAlive {
-            // Dead device became default (race with disconnect) — override to priority fallback
-            reEvaluateOutputDefault()
+        if !isAliveCheck(newDevice.id) {
+            if let fallback = fallbackOutput(excluding: newDefaultUID) {
+                selectDefaultOutput(fallback)
+            }
         } else {
-            // Genuine change to a live device — route followsDefault apps
+            if !priorOutputDisappeared { cancelPendingOutputSelection() }
             recordDefaultDeviceChange()
-            lastConfirmedDefaultUID = newDefaultUID
-            routeFollowsDefaultApps(to: newDefaultUID)
+            confirmDefaultOutput(newDefaultUID)
 
             let affectedApps = apps.filter { followsDefault.contains($0.id) }
             if !affectedApps.isEmpty {
@@ -615,7 +586,7 @@ extension AudioEngine {
     /// always use stereo mixdown (nil) — their tap never goes stale when the default changes.
     func preferredTapSourceDeviceUID(forOutputUIDs outputUIDs: [String], isFollowsDefault: Bool) -> String? {
         guard isFollowsDefault else { return nil }
-        guard let defaultUID = deviceVolumeMonitor.defaultDeviceUID else { return nil }
+        guard let defaultUID = lastConfirmedDefaultUID ?? deviceVolumeMonitor.defaultDeviceUID else { return nil }
         return outputUIDs.contains(defaultUID) ? defaultUID : nil
     }
 }

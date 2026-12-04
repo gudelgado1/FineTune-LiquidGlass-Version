@@ -332,6 +332,10 @@ extension AudioEngine {
         discardAllTaps()
 
         // 2. Re-enumerate devices and audio processes — every ID is new.
+        cancelPendingOutputSelection()
+        for deviceID in Array(aliveWatchers.keys) {
+            removeAliveWatcher(deviceID)
+        }
         processMonitor.stop()
         deviceMonitor.stop()
         deviceVolumeMonitor.stop()
@@ -345,7 +349,11 @@ extension AudioEngine {
         try? await Task.sleep(for: .milliseconds(500))
 
         // 4. Rebuild taps from persisted settings, and re-seed the default we track.
-        lastConfirmedDefaultUID = deviceVolumeMonitor.defaultDeviceUID
+        if let uid = deviceVolumeMonitor.defaultDeviceUID {
+            confirmDefaultOutput(uid)
+        } else {
+            lastConfirmedDefaultUID = nil
+        }
         applyPersistedSettings()
         if settingsManager.appSettings.lockInputDevice {
             restoreLockedInputDevice()

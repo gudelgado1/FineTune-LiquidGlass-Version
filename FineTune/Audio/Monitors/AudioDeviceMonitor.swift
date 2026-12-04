@@ -41,9 +41,6 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
     /// Called once after every debounced device-list change (see protocol doc).
     var onDeviceListChanged: (() -> Void)?
 
-    /// Returns current output device priority order (highest priority first) for deterministic callback ordering
-    var outputPriorityOrder: (() -> [String])?
-
     /// Returns current input device priority order (highest priority first) for deterministic callback ordering
     var inputPriorityOrder: (() -> [String])?
 
@@ -57,7 +54,8 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
         mElement: kAudioObjectPropertyElementMain
     )
 
-    private var knownDeviceUIDs: Set<String> = []
+    private var lastEnumeratedDeviceIDs: [AudioDeviceID] = []
+    private var knownOutputUIDs: [String] = []
     private var knownInputDeviceUIDs: Set<String> = []
 
     /// Listeners for kAudioDevicePropertyDataSource changes on built-in devices (headphone jack detection)
@@ -67,6 +65,8 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
     /// Querying device properties during the burst produces HALC_ShellObject errors because
     /// HAL proxy objects are mid-transition. 50ms lets the HAL stabilize before we enumerate.
     private var deviceListDebounceTask: Task<Void, Never>?
+    private var pendingDataSourceRefresh = false
+    private var lastEagerRefresh: ContinuousClock.Instant?
 
     func start() {
         guard deviceListListenerBlock == nil else { return }
@@ -101,6 +101,8 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
 
         deviceListDebounceTask?.cancel()
         deviceListDebounceTask = nil
+        pendingDataSourceRefresh = false
+        lastEagerRefresh = nil
 
         if let block = deviceListListenerBlock {
             HALListenerRetirement.remove(.system, address: deviceListAddress, block: block)
@@ -129,9 +131,9 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
         inputDevicesByID[id]
     }
 
-    private func refresh() {
+    private func refresh(using currentDeviceIDs: [AudioDeviceID]? = nil) {
         do {
-            let deviceIDs = try AudioObjectID.readDeviceList()
+            let deviceIDs = try currentDeviceIDs ?? AudioObjectID.readDeviceList()
             var outputDeviceList: [AudioDevice] = []
             var inputDeviceList: [AudioDevice] = []
 
@@ -194,8 +196,9 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
             }
 
             // Update output devices
+            lastEnumeratedDeviceIDs = deviceIDs
             outputDevices = outputDeviceList.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            knownDeviceUIDs = Set(outputDeviceList.map(\.uid))
+            knownOutputUIDs = outputDeviceList.map(\.uid)
             devicesByUID = Dictionary(uniqueKeysWithValues: outputDevices.map { ($0.uid, $0) })
             devicesByID = Dictionary(uniqueKeysWithValues: outputDevices.map { ($0.id, $0) })
 
@@ -234,7 +237,7 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.listenerLifetime == lifetime else { return }
-                    self.scheduleDeviceListRefresh()
+                    self.scheduleDeviceListRefresh(dataSourceChanged: true)
                 }
             }
             let status = AudioObjectAddPropertyListenerBlock(deviceID, &address, .main, block)
@@ -278,17 +281,50 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
     /// Coalesces rapid HAL notifications into a single refresh after 50ms of quiet.
     /// Without this, querying device properties mid-burst produces HALC_ShellObject errors
     /// because HAL proxy objects haven't stabilized yet.
-    private func scheduleDeviceListRefresh() {
+    private func scheduleDeviceListRefresh(dataSourceChanged: Bool = false) {
+        pendingDataSourceRefresh = pendingDataSourceRefresh || dataSourceChanged
         deviceListDebounceTask?.cancel()
         deviceListDebounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(50))
             guard !Task.isCancelled, let self else { return }
+            self.deviceListDebounceTask = nil
+            let dataSourceChanged = self.pendingDataSourceRefresh
+            self.pendingDataSourceRefresh = false
+            let eagerRefresh = self.lastEagerRefresh
+            self.lastEagerRefresh = nil
+
+            // A default-output callback can reconcile an inventory just before
+            // the hardware list notification arrives. Reuse that inventory if
+            // the IDs are still the same. A jack notification always refreshes.
+            if !dataSourceChanged, let eagerRefresh,
+               eagerRefresh.duration(to: .now) < .milliseconds(150),
+               let ids = try? AudioObjectID.readDeviceList() {
+                if ids == self.lastEnumeratedDeviceIDs {
+                    self.onDeviceListChanged?()
+                } else {
+                    self.handleDeviceListChanged(using: ids)
+                }
+                return
+            }
             self.handleDeviceListChanged()
         }
     }
 
-    private func handleDeviceListChanged() {
-        let previousOutputUIDs = knownDeviceUIDs
+    func refreshForDefaultOutputChange(_ uid: String) {
+        guard let deviceIDs = try? AudioObjectID.readDeviceList(),
+              deviceIDs != lastEnumeratedDeviceIDs || devicesByUID[uid] == nil else { return }
+        // The upcoming list refresh is covered by this reconciliation. Keep its
+        // liveness notification even if the rebuilt lists have not changed.
+        let hadQueuedRefresh = deviceListDebounceTask != nil
+        deviceListDebounceTask?.cancel()
+        deviceListDebounceTask = nil
+        pendingDataSourceRefresh = false
+        lastEagerRefresh = .now
+        handleDeviceListChanged(using: deviceIDs, notifyIfUnchanged: hadQueuedRefresh)
+    }
+
+    private func handleDeviceListChanged(using deviceIDs: [AudioDeviceID]? = nil, notifyIfUnchanged: Bool = true) {
+        let previousOutputUIDs = Set(knownOutputUIDs)
         let previousInputUIDs = knownInputDeviceUIDs
 
         // Capture names before refresh removes devices from list
@@ -301,19 +337,18 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
             inputDeviceNames[device.uid] = device.name
         }
 
-        refresh()
+        refresh(using: deviceIDs)
 
         // Handle output device changes
-        let currentOutputUIDs = knownDeviceUIDs
+        let currentOutputUIDs = Set(knownOutputUIDs)
         let disconnectedOutputUIDs = previousOutputUIDs.subtracting(currentOutputUIDs)
         for uid in disconnectedOutputUIDs {
             let name = outputDeviceNames[uid] ?? uid
             logger.info("Output device disconnected: \(name) (\(uid))")
             onDeviceDisconnected?(uid, name)
         }
-        let connectedOutputUIDs = currentOutputUIDs.subtracting(previousOutputUIDs)
-        let sortedConnectedOutput = sortByPriority(uids: connectedOutputUIDs, priorityOrder: outputPriorityOrder?() ?? [])
-        for uid in sortedConnectedOutput {
+        // One HAL refresh can report several additions without individual timestamps.
+        for uid in knownOutputUIDs where !previousOutputUIDs.contains(uid) {
             if let device = devicesByUID[uid] {
                 logger.info("Output device connected: \(device.name) (\(uid))")
                 onDeviceConnected?(uid, device.name)
@@ -341,7 +376,9 @@ final class AudioDeviceMonitor: AudioDeviceProviding {
         // coreaudiod restart destroys our private aggregate devices and surfaces
         // as a bare device-list change (no per-device disconnect), so this is the
         // hook that lets the engine revalidate tap liveness in that case.
-        onDeviceListChanged?()
+        if notifyIfUnchanged || previousOutputUIDs != currentOutputUIDs || previousInputUIDs != currentInputUIDs {
+            onDeviceListChanged?()
+        }
     }
 
 }

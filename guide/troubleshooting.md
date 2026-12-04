@@ -43,23 +43,18 @@ There are two cases.
 
 Auto-detection gets it right for most devices, but some USB DACs and HDMI/DisplayPort outputs advertise a hardware slider that doesn't actually move the output level. If the device slider doesn't change the volume, open the device inspector (the info button on the device row) and turn on **Software volume**. FineTune remembers the choice per device. The toggle is hidden when auto-detect already picked Software, because there's no alternative backend to switch to.
 
-## Audio device not switching automatically
+## Automatic audio output switching
 
-FineTune uses a **device priority list** to decide which output device to use. When a device connects, FineTune only switches to it if it's ranked higher than the current device. When a device disconnects, FineTune falls back to the next highest-priority device that's still connected.
+FineTune selects a newly connected audio output when macOS reports it as available.
+If you disconnect the active output, FineTune returns to the most recently used output
+that's still available.
 
-By default, devices are added to the bottom of the list in the order they're first seen. Since your Mac's built-in speakers are always connected, they end up at the top (highest priority), so FineTune won't auto-switch to headphones, external speakers, or other devices when they connect.
+You can select an output in FineTune or macOS Sound settings at any time. If you
+select another output and then disconnect the device you were previously using,
+your current selection stays active.
 
-**This is a one-time setup.** Once you set your preferred order, it's saved permanently and works across app restarts.
-
-**How to reorder:**
-
-1. Click the **pencil icon** in the menu bar popup to enter edit mode
-2. **Drag** devices to reorder, or **click the priority number** and type a new position
-3. Click the **checkmark** to exit edit mode — your order is saved
-
-The device at position 1 has the highest priority. FineTune will always prefer the highest-priority device that's currently connected.
-
-Input and output devices have **separate priority lists** — switch between them using the tabs in edit mode.
+The pencil button reorders the device list. Input devices have their own list and
+settings.
 
 > **Note:** For AirPods, taking them out of your ears and putting them back in (without the case) is handled by macOS Automatic Ear Detection. FineTune doesn't interfere with that.
 

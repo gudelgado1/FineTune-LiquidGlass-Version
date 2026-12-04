@@ -260,7 +260,7 @@ private struct EditablePriority: View {
         .contentShape(Rectangle())
         .onTapGesture { if !isEditing { startEditing() } }
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Edit priority position")
+        .accessibilityLabel("Edit device position")
         .onHover { hovering in
             isHovered = hovering
             if hovering {

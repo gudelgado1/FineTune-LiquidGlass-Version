@@ -202,8 +202,16 @@ final class MockDeviceVolumeProviding: DeviceVolumeProviding {
         self.deviceMonitor = deviceMonitor
     }
 
+    var failedDefaultOutputWrites = 0
+    private(set) var defaultOutputWrites: [AudioDeviceID] = []
+
     @discardableResult
     func setDefaultDevice(_ deviceID: AudioDeviceID) -> Bool {
+        defaultOutputWrites.append(deviceID)
+        if failedDefaultOutputWrites > 0 {
+            failedDefaultOutputWrites -= 1
+            return false
+        }
         guard let uid = deviceMonitor.device(for: deviceID)?.uid else { return false }
         defaultDeviceID = deviceID
         defaultDeviceUID = uid

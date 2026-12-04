@@ -47,12 +47,13 @@ final class AudioEngine {
     var appliedPIDs: Set<pid_t> = []
     var appDeviceRouting: [pid_t: String] = [:]  // pid → deviceUID (always explicit)
     var followsDefault: Set<pid_t> = []  // Apps that follow system default
-    /// The last output default confirmed by FineTune (user change or programmatic switch).
-    /// Used to restore after macOS auto-switches to a lower-priority device.
+    /// The last confirmed output and the previously used outputs, oldest first.
     var lastConfirmedDefaultUID: String?
-    /// Timestamp of the last auto-switch override. Used to distinguish rapid BT auto-switches
-    /// (< 1s apart) from deliberate user changes (> 1s after last override).
-    var lastAutoSwitchOverrideTime: Date?
+    var previousOutputUIDs: [String] = []
+    var pendingConnectedOutputUID: String?
+    var retryingOutputUID: String?
+    var outputSelectionRetryTask: Task<Void, Never>?
+    var isSettingDefaultOutput = false
     var pendingCleanup: [pid_t: Task<Void, Never>] = [:]  // Grace period for stale tap cleanup
     /// Centralized scheduler for non-RT periodic/delayed work. Replaces the
     /// prior ad-hoc `Task<Void, Never>?` properties for staleCleanup and
@@ -125,7 +126,6 @@ final class AudioEngine {
         case pendingAutoSwitch(connectedDeviceUID: String, timeoutTask: Task<Void, Never>)
     }
 
-    var outputPriorityState: PriorityState = .stable
     var inputPriorityState: PriorityState = .stable
 
     /// Grace period for auto-switch detection (wired devices)
@@ -136,7 +136,6 @@ final class AudioEngine {
 
     // MARK: - Echo Suppression
 
-    let outputEchoTracker = EchoTracker(label: "Output")
     let inputEchoTracker = EchoTracker(label: "Input")
 
     var outputDevices: [AudioDevice] {
@@ -250,9 +249,6 @@ final class AudioEngine {
             }
         }
 
-        outputEchoTracker.onTimeout = { [weak self] _ in
-            self?.restoreConfirmedDefault()
-        }
         inputEchoTracker.onTimeout = { [weak self] _ in
             guard let self, self.settingsManager.appSettings.lockInputDevice else { return }
             self.restoreLockedInputDevice()
@@ -381,26 +377,26 @@ final class AudioEngine {
             self?.scheduleStaleCleanup()
         }
 
-        // Priority order closures — only for concrete AudioDeviceMonitor
-        if let realMonitor = deviceMonitor as? AudioDeviceMonitor {
-            realMonitor.outputPriorityOrder = { [weak self] in
-                self?.settingsManager.devicePriorityOrder ?? []
-            }
+        let realMonitor = deviceMonitor as? AudioDeviceMonitor
+        // Input priority ordering is only needed by the concrete monitor.
+        if let realMonitor {
             realMonitor.inputPriorityOrder = { [weak self] in
                 self?.settingsManager.inputDevicePriorityOrder ?? []
             }
         }
 
+        let observesHardware = realMonitor != nil
         deviceMonitor.onDeviceDisconnected = { [weak self] deviceUID, deviceName in
             DiagnosticLog.log("device: DISCONNECTED \(deviceName) (\(deviceUID))")
             self?.handleDeviceDisconnected(deviceUID, name: deviceName)
-            self?.bluetoothDeviceMonitor.refresh()
+            // Simulated device-list events must not trigger Bluetooth access on the host.
+            if observesHardware { self?.bluetoothDeviceMonitor.refresh() }
         }
 
         deviceMonitor.onDeviceConnected = { [weak self] deviceUID, deviceName in
             DiagnosticLog.log("device: CONNECTED \(deviceName) (\(deviceUID))")
             self?.handleDeviceConnected(deviceUID, name: deviceName)
-            self?.bluetoothDeviceMonitor.notifyDeviceAppearedInCoreAudio()
+            if observesHardware { self?.bluetoothDeviceMonitor.notifyDeviceAppearedInCoreAudio() }
         }
 
         deviceMonitor.onInputDeviceDisconnected = { [weak self] deviceUID, deviceName in
@@ -469,6 +465,10 @@ final class AudioEngine {
         audioSystemHealth.stop()
         processMonitor.stop()
         deviceMonitor.stop()
+        cancelPendingOutputSelection()
+        for deviceID in Array(aliveWatchers.keys) {
+            removeAliveWatcher(deviceID)
+        }
         for tap in taps.values {
             tap.invalidate()
         }
@@ -751,19 +751,12 @@ final class AudioEngine {
         }
     }
 
-    /// Sets the system default output device, routes followsDefault apps, and registers
-    /// an echo so the resulting CoreAudio callback is consumed rather than treated as
-    /// an external change.
-    /// UI code should call this instead of `deviceVolumeMonitor.setDefaultDevice` directly.
+    /// Records an explicit output choice from the FineTune UI.
     @discardableResult
     func setDefaultOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
-        guard deviceVolumeMonitor.setDefaultDevice(deviceID) else { return false }
-        if let uid = deviceMonitor.outputDevices.first(where: { $0.id == deviceID })?.uid {
-            outputEchoTracker.increment(uid)
-            lastConfirmedDefaultUID = uid
-            routeFollowsDefaultApps(to: uid)
-        }
-        return true
+        guard let device = outputDevices.first(where: { $0.id == deviceID }) else { return false }
+        cancelPendingOutputSelection()
+        return selectDefaultOutput(device)
     }
 
     /// Sets the output device for an app.

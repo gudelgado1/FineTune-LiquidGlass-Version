@@ -89,7 +89,7 @@ open FineTune.xcodeproj   # Xcode 27+ — compile e rode o esquema "FineTune"
 
 Pronto. Ajuste os sliders, direcione o áudio e explore o EQ pela barra de menus.
 
-> **Dica:** Quer que o FineTune troque automaticamente para um dispositivo quando você o conecta? Entre no modo de edição (ícone de lápis) e arraste-o acima das caixas internas. É uma configuração única — sua ordem preferida fica salva permanentemente.
+> **Dica:** Ao conectar um dispositivo de saída, o FineTune passa o áudio para ele. Ao desconectá-lo, volta à saída anterior disponível. Você pode escolher outra saída a qualquer momento.
 
 ## Recursos
 
@@ -111,7 +111,7 @@ Pronto. Ajuste os sliders, direcione o áudio e explore o EQ pela barra de menus
 ### 🔀 Roteamento de áudio
 - **Saída multi-dispositivo** — Direcione o áudio para vários dispositivos ao mesmo tempo
 - **Roteamento de áudio** — Envie apps para saídas diferentes ou siga o padrão do sistema
-- **Prioridade de dispositivos** — Escolha para qual dispositivo o FineTune troca quando um novo é conectado; fallback automático na desconexão
+- **Troca automática de saída** — Usa a saída recém-conectada e volta à saída anterior disponível ao desconectar
 - **Restauração automática** — Quando um dispositivo reconecta, os apps voltam a ele com volume, roteamento e EQ intactos
 
 ### 🎛 EQ e correção

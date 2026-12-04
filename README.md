@@ -89,7 +89,7 @@ open FineTune.xcodeproj   # Xcode 27+ — build & run the "FineTune" scheme
 
 That's it. Adjust sliders, route audio, and explore EQ from the menu bar.
 
-> **Tip:** Want FineTune to auto-switch to a specific device when you connect it? Open edit mode (pencil icon) and drag it above the built-in speakers. This is a one-time setup — your preferred order is saved permanently.
+> **Tip:** A newly connected audio output becomes the system default. Unplug it to return to the previous available output. You can select a different output at any time.
 
 ## Features
 
@@ -111,7 +111,7 @@ That's it. Adjust sliders, route audio, and explore EQ from the menu bar.
 ### 🔀 Audio Routing
 - **Multi-device output** — Route audio to multiple devices simultaneously
 - **Audio routing** — Send apps to different outputs or follow system default
-- **Device priority** — Choose which device FineTune switches to when a new device connects; auto-fallback on disconnect
+- **Automatic output switching** — Use the most recently connected output and return to the previous available output on disconnect
 - **Auto-restore** — When a device reconnects, apps automatically return to it with their volume, routing, and EQ intact
 
 ### 🎛 EQ & Correction

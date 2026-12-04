@@ -68,8 +68,6 @@ struct MenuBarPopupView: View {
 
     /// Which device tab is selected (false = output, true = input)
     @State var showingInputDevices = false
-    /// Alternatives are disclosed on demand so apps stay near the active output.
-    @State var showingOtherOutputs = false
 
     /// Track which app has its EQ panel expanded (only one at a time)
     /// Uses DisplayableApp.id (String) to work with both active and inactive apps
@@ -146,7 +144,7 @@ struct MenuBarPopupView: View {
                 deviceTabsHeader
                 Spacer()
                 if isEditingDevicePriority {
-                    Text("Drag or type a number to set priority")
+                    Text("Drag or type a number to reorder devices")
                         .font(.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 } else {
@@ -238,11 +236,7 @@ struct MenuBarPopupView: View {
         }
         .onChange(of: deviceVolumeMonitor.defaultDeviceID) { _, _ in
             updateSortedDevices()
-            if !showingInputDevices && !isEditingDevicePriority {
-                setShowingOtherOutputs(false)
-            } else {
-                syncNavOrder()
-            }
+            syncNavOrder()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
             // Global notification — fires for every window in the process. Filter to
@@ -372,8 +366,6 @@ struct MenuBarPopupView: View {
             withAnimation(DesignTokens.Animation.disclosure) {
                 expandedRowID = nil
             }
-        } else if showingOtherOutputs && !showingInputDevices {
-            setShowingOtherOutputs(false)
         } else {
             NSApp.keyWindow?.resignKey()
         }

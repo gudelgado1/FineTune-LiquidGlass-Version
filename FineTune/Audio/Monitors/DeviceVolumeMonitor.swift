@@ -386,6 +386,11 @@ final class DeviceVolumeMonitor: DeviceVolumeProviding {
     }
 
     /// Sets a device as the macOS system default output device
+    func readCurrentDefaultOutputUID() -> String? {
+        guard let id = try? AudioDeviceID.readDefaultOutputDevice(), id.isValid else { return nil }
+        return try? id.readDeviceUID()
+    }
+
     @discardableResult
     func setDefaultDevice(_ deviceID: AudioDeviceID) -> Bool {
         guard deviceID.isValid else {

@@ -164,6 +164,133 @@ struct AudioEngineResilienceTests {
         #expect(harness.engine.diagnosticsSnapshot().defaultDeviceChangeEvents == 1)
     }
 
+    @Test("A newly connected output wins over the saved order and returns to the previous output")
+    func connectionWinsAndReturnsToPreviousOutput() {
+        let speaker = makeDevice(id: 501, uid: "speaker", name: "Speaker")
+        let other = makeDevice(id: 502, uid: "other", name: "Other")
+        let headphones = makeDevice(id: 503, uid: "headphones", name: "Headphones")
+        let harness = makeHarness(app: makeApp(pid: 61005), devices: [other, speaker], defaultUID: speaker.uid)
+
+        harness.deviceMonitor.addOutputDevice(headphones)
+        harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+        #expect(harness.volume.defaultDeviceUID == headphones.uid)
+
+        harness.deviceMonitor.removeOutputDevice(uid: headphones.uid)
+        harness.deviceMonitor.onDeviceDisconnected?(headphones.uid, headphones.name)
+        #expect(harness.volume.defaultDeviceUID == speaker.uid)
+    }
+
+    @Test("Disconnecting headphones preserves a manual selection in FineTune or macOS")
+    func unplugPreservesManualOutput() {
+        let speaker = makeDevice(id: 511, uid: "speaker", name: "Speaker")
+        let other = makeDevice(id: 512, uid: "other", name: "Other")
+        let headphones = makeDevice(id: 513, uid: "headphones", name: "Headphones")
+
+        for selectInFineTune in [true, false] {
+            let harness = makeHarness(app: makeApp(pid: 61006), devices: [speaker, other], defaultUID: speaker.uid)
+            harness.deviceMonitor.addOutputDevice(headphones)
+            harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+            #expect(harness.volume.defaultDeviceUID == headphones.uid)
+            if selectInFineTune {
+                #expect(harness.engine.setDefaultOutputDevice(other.id))
+            } else {
+                #expect(harness.volume.setDefaultDevice(other.id))
+            }
+
+            harness.deviceMonitor.removeOutputDevice(uid: headphones.uid)
+            harness.deviceMonitor.onDeviceDisconnected?(headphones.uid, headphones.name)
+            #expect(harness.volume.defaultDeviceUID == other.uid)
+        }
+    }
+
+    @Test("The previous output wins even if macOS has already picked a different fallback")
+    func restoresPreviousOutputAfterEarlySystemFallback() {
+        let other = makeDevice(id: 521, uid: "other", name: "Other")
+        let speaker = makeDevice(id: 522, uid: "speaker", name: "Speaker")
+        let headphones = makeDevice(id: 523, uid: "headphones", name: "Headphones")
+        let harness = makeHarness(app: makeApp(pid: 61007), devices: [other, speaker], defaultUID: speaker.uid)
+
+        harness.deviceMonitor.addOutputDevice(headphones)
+        harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+        #expect(harness.volume.defaultDeviceUID == headphones.uid)
+
+        harness.deviceMonitor.removeOutputDevice(uid: headphones.uid)
+        #expect(harness.volume.setDefaultDevice(other.id))
+        harness.deviceMonitor.onDeviceDisconnected?(headphones.uid, headphones.name)
+        #expect(harness.volume.defaultDeviceUID == speaker.uid)
+    }
+
+    @Test("Multiple connections unwind through the available output history")
+    func disconnectUnwindsOutputHistory() {
+        let speaker = makeDevice(id: 531, uid: "speaker", name: "Speaker")
+        let headphones = makeDevice(id: 532, uid: "headphones", name: "Headphones")
+        let usb = makeDevice(id: 533, uid: "usb", name: "USB")
+        let harness = makeHarness(app: makeApp(pid: 61008), devices: [speaker], defaultUID: speaker.uid)
+
+        for device in [headphones, usb] {
+            harness.deviceMonitor.addOutputDevice(device)
+            harness.deviceMonitor.onDeviceConnected?(device.uid, device.name)
+            #expect(harness.volume.defaultDeviceUID == device.uid)
+        }
+        for (device, fallback) in [(usb, headphones), (headphones, speaker)] {
+            harness.deviceMonitor.removeOutputDevice(uid: device.uid)
+            harness.deviceMonitor.onDeviceDisconnected?(device.uid, device.name)
+            #expect(harness.volume.defaultDeviceUID == fallback.uid)
+        }
+    }
+
+    @Test("a transient HAL refusal retries the newly connected output")
+    func retriesNewOutput() async {
+        let speaker = makeDevice(id: 541, uid: "speaker", name: "Speaker")
+        let headphones = makeDevice(id: 542, uid: "headphones", name: "Headphones")
+        let harness = makeHarness(app: makeApp(pid: 61009), devices: [speaker], defaultUID: speaker.uid)
+        harness.volume.failedDefaultOutputWrites = 1
+        harness.deviceMonitor.addOutputDevice(headphones)
+        harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+        #expect(harness.volume.defaultDeviceUID == speaker.uid)
+
+        await drainMainActorTasks()
+        #expect(harness.volume.defaultDeviceUID == headphones.uid)
+        #expect(harness.volume.defaultOutputWrites.filter { $0 == headphones.id }.count == 2)
+    }
+
+    @Test("selecting an output manually cancels an automatic retry")
+    func manualSelectionCancelsRetry() async {
+        let speaker = makeDevice(id: 551, uid: "speaker", name: "Speaker")
+        let headphones = makeDevice(id: 552, uid: "headphones", name: "Headphones")
+        let harness = makeHarness(app: makeApp(pid: 61010), devices: [speaker], defaultUID: speaker.uid)
+        harness.volume.failedDefaultOutputWrites = 1
+        harness.deviceMonitor.addOutputDevice(headphones)
+        harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+        #expect(harness.engine.setDefaultOutputDevice(speaker.id))
+
+        await drainMainActorTasks()
+        #expect(harness.volume.defaultDeviceUID == speaker.uid)
+        #expect(harness.volume.defaultOutputWrites.filter { $0 == headphones.id }.count == 1)
+    }
+
+    @Test("a failed disconnect write does not route apps before a selection is confirmed")
+    func waitsForConfirmedFallback() async {
+        let app = makeApp(pid: 61011)
+        let speaker = makeDevice(id: 561, uid: "speaker", name: "Speaker")
+        let headphones = makeDevice(id: 562, uid: "headphones", name: "Headphones")
+        let harness = makeHarness(app: app, devices: [speaker, headphones], defaultUID: headphones.uid)
+        let tap = ResilienceTap(app: app, deviceUIDs: [headphones.uid])
+        harness.engine.taps[app.id] = tap
+        harness.engine.followsDefault.insert(app.id)
+        harness.engine.appDeviceRouting[app.id] = headphones.uid
+        harness.volume.failedDefaultOutputWrites = 1
+        harness.deviceMonitor.removeOutputDevice(uid: headphones.uid)
+        harness.deviceMonitor.onDeviceDisconnected?(headphones.uid, headphones.name)
+        #expect(harness.engine.appDeviceRouting[app.id] != speaker.uid)
+        #expect(tap.switchDeviceCalls.isEmpty)
+
+        await drainMainActorTasks()
+        #expect(harness.volume.defaultDeviceUID == speaker.uid)
+        #expect(harness.engine.appDeviceRouting[app.id] == speaker.uid)
+        #expect(tap.currentDeviceUIDs == [speaker.uid])
+    }
+
     private func makeHarness(
         app: AudioApp,
         devices: [AudioDevice],

@@ -19,6 +19,9 @@ protocol DeviceVolumeProviding: AnyObject {
     var onDefaultDeviceChanged: ((String) -> Void)? { get set }
     var onDefaultInputDeviceChanged: ((String) -> Void)? { get set }
 
+    /// Reads the actual system output, which can lead the cached notification state.
+    func readCurrentDefaultOutputUID() -> String?
+
     @discardableResult
     func setDefaultDevice(_ deviceID: AudioDeviceID) -> Bool
     @discardableResult
@@ -52,6 +55,8 @@ protocol DeviceVolumeProviding: AnyObject {
 }
 
 extension DeviceVolumeProviding {
+    func readCurrentDefaultOutputUID() -> String? { defaultDeviceUID }
+
     func outputProcessingGain(for deviceID: AudioDeviceID) -> Float {
         1.0
     }
