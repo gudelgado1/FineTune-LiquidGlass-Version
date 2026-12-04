@@ -240,7 +240,7 @@ struct AudioEngineResilienceTests {
     }
 
     @Test("a transient HAL refusal retries the newly connected output")
-    func retriesNewOutput() async {
+    func retriesNewOutput() async throws {
         let speaker = makeDevice(id: 541, uid: "speaker", name: "Speaker")
         let headphones = makeDevice(id: 542, uid: "headphones", name: "Headphones")
         let harness = makeHarness(app: makeApp(pid: 61009), devices: [speaker], defaultUID: speaker.uid)
@@ -249,28 +249,31 @@ struct AudioEngineResilienceTests {
         harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
         #expect(harness.volume.defaultDeviceUID == speaker.uid)
 
-        await drainMainActorTasks()
+        let retry = try #require(harness.engine.outputSelectionRetryTask)
+        await retry.value
         #expect(harness.volume.defaultDeviceUID == headphones.uid)
         #expect(harness.volume.defaultOutputWrites.filter { $0 == headphones.id }.count == 2)
     }
 
     @Test("selecting an output manually cancels an automatic retry")
-    func manualSelectionCancelsRetry() async {
+    func manualSelectionCancelsRetry() async throws {
         let speaker = makeDevice(id: 551, uid: "speaker", name: "Speaker")
         let headphones = makeDevice(id: 552, uid: "headphones", name: "Headphones")
         let harness = makeHarness(app: makeApp(pid: 61010), devices: [speaker], defaultUID: speaker.uid)
         harness.volume.failedDefaultOutputWrites = 1
         harness.deviceMonitor.addOutputDevice(headphones)
         harness.deviceMonitor.onDeviceConnected?(headphones.uid, headphones.name)
+        let retry = try #require(harness.engine.outputSelectionRetryTask)
         #expect(harness.engine.setDefaultOutputDevice(speaker.id))
+        #expect(retry.isCancelled)
 
-        await drainMainActorTasks()
+        await retry.value
         #expect(harness.volume.defaultDeviceUID == speaker.uid)
         #expect(harness.volume.defaultOutputWrites.filter { $0 == headphones.id }.count == 1)
     }
 
     @Test("a failed disconnect write does not route apps before a selection is confirmed")
-    func waitsForConfirmedFallback() async {
+    func waitsForConfirmedFallback() async throws {
         let app = makeApp(pid: 61011)
         let speaker = makeDevice(id: 561, uid: "speaker", name: "Speaker")
         let headphones = makeDevice(id: 562, uid: "headphones", name: "Headphones")
@@ -285,9 +288,16 @@ struct AudioEngineResilienceTests {
         #expect(harness.engine.appDeviceRouting[app.id] != speaker.uid)
         #expect(tap.switchDeviceCalls.isEmpty)
 
-        await drainMainActorTasks()
+        let retry = try #require(harness.engine.outputSelectionRetryTask)
+        await retry.value
         #expect(harness.volume.defaultDeviceUID == speaker.uid)
         #expect(harness.engine.appDeviceRouting[app.id] == speaker.uid)
+
+        // The tap switches in a separate task after the default is confirmed.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while tap.currentDeviceUIDs != [speaker.uid] && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(tap.currentDeviceUIDs == [speaker.uid])
     }
 
